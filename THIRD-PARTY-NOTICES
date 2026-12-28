@@ -1,0 +1,4 @@
+This mod contains no bundled third-party source code, fonts, or prebuilt binaries.
+
+It is built against the tinkerglass mod SDK headers (tg.h, tg_hub.h, tg_popup.h, tg_status.h,
+tg_request.h, tg_sym.h, tgc.h, tg_ui.h — AGPL-3.0-or-later; see NOTICE and LICENSE).
