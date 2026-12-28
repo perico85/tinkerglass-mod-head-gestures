@@ -113,10 +113,12 @@ typedef struct {
     int sd_is_internal;
 } telemetry_t;
 
+#ifdef TG_PATH_SOC_MONITOR
 static int cmp_int(const void *a, const void *b) {
     int x = *(const int *)a, y = *(const int *)b;
     return (x > y) - (x < y);
 }
+#endif
 
 static void read_preload_state(telemetry_t *t) {
     char p[256], buf[448];
@@ -148,10 +150,50 @@ static void read_preload_state(telemetry_t *t) {
     }
 }
 
+/* Read-only tail search of DJI's blackbox log (SDK 1.6.0 compatible). */
+static int hg_dji_report(const char *key, char *out, size_t n) {
+    char path[TGC_PATH_MAX];
+    FILE *f = fopen(tgc_path(path, sizeof path, TG_PATH_BLACKBOX_LOG), "re");
+    if (!f) return 0;
+    int found = 0;
+    long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : 0;
+    for (long want = (64L << 10); size > 0 && !found && want <= (1L << 20); want *= 4) {
+        long take = size > want ? want : size;
+        char *buf = (char *)malloc((size_t)take + 1);
+        if (!buf || fseek(f, size - take, SEEK_SET) != 0) { free(buf); break; }
+        size_t got = fread(buf, 1, (size_t)take, f);
+        for (size_t i = 0; i < got; i++) if (!buf[i]) buf[i] = ' ';
+        buf[got] = 0;
+        char *last = NULL, *end = NULL;
+        for (char *q = strstr(buf, key); q; q = strstr(q + 1, key)) {
+            char *nl = strchr(q, '\n');
+            if (!nl) break;
+            last = q; end = nl;
+        }
+        if (last) { *end = 0; snprintf(out, n, "%s", last); found = 1; }
+        free(buf);
+        if (take == size) break;
+    }
+    fclose(f);
+    return found;
+}
+
+static int hg_battery(int *soc, int *charging, int *temp_c10) {
+    char l[256];
+    int v = 0, ch = 0, t = 0;
+    if (!hg_dji_report("real_soc:", l, sizeof l) || sscanf(l, "real_soc:%d", &v) != 1) return 0;
+    const char *c = strstr(l, "bat_on_charge:"), *tt = strstr(l, "temperature:");
+    int has_t = tt && sscanf(tt, "temperature:%d", &t) == 1;
+    *soc = v;
+    *charging = c && sscanf(c, "bat_on_charge:%d", &ch) == 1 && ch != 0;
+    *temp_c10 = has_t ? t : 0;
+    return has_t ? 2 : 1;
+}
+
 static void read_hw_telemetry(telemetry_t *t) {
-    /* Battery & pack temp (exact same verified source as tgd & core.settings) */
+    /* Battery & pack temp from DJI blackbox report */
     int soc = 0, chg = 0, tc10 = 0;
-    int fb = tgc_battery(&soc, &chg, &tc10);
+    int fb = hg_battery(&soc, &chg, &tc10);
     t->has_batt = fb >= 1;
     t->has_batt_temp = fb == 2;
     if (fb >= 1) {
@@ -160,9 +202,10 @@ static void read_hw_telemetry(telemetry_t *t) {
         t->batt_temp_c = (tc10 + (tc10 < 0 ? -5 : 5)) / 10;
     }
 
-    /* SoC CPU median temp (only when DJI's on-chip monitor start != 0) */
+    /* SoC CPU median temp */
     t->has_cpu_temp = 0;
     char p[TGC_PATH_MAX], b[32];
+#ifdef TG_PATH_SOC_MONITOR
     tgc_join(p, sizeof p, TG_PATH_SOC_MONITOR, "start");
     if (tgc_read(p, b, sizeof b) > 0 && atoi(b) != 0) {
         int vals[8], n = 0;
@@ -180,19 +223,28 @@ static void read_hw_telemetry(telemetry_t *t) {
             t->has_cpu_temp = 1;
         }
     }
+#else
+    if (tgc_read(tgc_path(p, sizeof p, "/sys/class/thermal/thermal_zone0/temp"), b, sizeof b) > 0) {
+        int v = atoi(b);
+        if (v > 0) {
+            t->cpu_temp_c = (v > 1000) ? ((v + 500) / 1000) : v;
+            t->has_cpu_temp = 1;
+        }
+    }
+#endif
 
-    /* RF temp & fan RPM from DJI system log (exact same format as core.settings) */
+    /* RF temp & fan RPM from DJI system log */
     char line[256];
     int rft = 0;
     t->has_rf_temp = 0;
-    if (tgc_dji_report("rf_temperature_group", line, sizeof line) &&
+    if (hg_dji_report("rf_temperature_group", line, sizeof line) &&
         sscanf(line, "rf_temperature_group, %*d<-> %d", &rft) == 1 && rft != 0) {
         t->rf_temp_c = (rft + (rft < 0 ? -5 : 5)) / 10;
         t->has_rf_temp = 1;
     }
 
     t->has_fan = 0;
-    if (tgc_dji_report("fan capture cnt[", line, sizeof line)) {
+    if (hg_dji_report("fan capture cnt[", line, sizeof line)) {
         const char *rp = strstr(line, "rpm[");
         int rpm = 0, tgt = -1;
         if (rp && sscanf(rp, "rpm[%d]", &rpm) == 1) {
