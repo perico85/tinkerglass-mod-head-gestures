@@ -4,8 +4,9 @@
  * Runs as an independent process outside dji_glasses ("use": ["ui"]):
  *   - Subscribes to core.hub TG_HUB_TOPIC_IMU (100 Hz MCU attitude quaternions).
  *   - Drives gesture.h DSP detector with adaptive yaw baseline and double/hold/flick filtering.
- *   - Dispatches DVR Record / Quick Mute / Real View / Console actions to head_gestures.so over
- *     the RAM command socket (run/head_gestures/tg-head-gestures-cmd.sock).
+ *   - Dispatches DVR Record / Quick Mute / Real View / Console actions and queries live
+ *     DJI state from head_gestures.so purely in RAM over run/head_gestures/bridge.sock
+ *     (mode 0600, zero flash writes for live state).
  *   - Renders a sleek, translucent, theme-aware Telemetry HUD overlay card (and compact action
  *     toasts) via tg_ui_open_canvas() onto core.display's TG_FILE_OVERLAY while temporarily
  *     holding LOCK_EX | LOCK_NB on TG_FILE_OVERLAY_LOCK — releasing the lock immediately on hide
@@ -68,6 +69,7 @@ static void on_usr1(int sig) { (void)sig; g_recenter_req = 1; }
 static char g_run_dir[256];
 static char g_run_root[256];
 static char g_cfg_file[256];
+static char g_bridge_sock[300];
 static char g_lock_path[300];
 static char g_state_path[300];
 static char g_status_path[300];
@@ -84,6 +86,7 @@ static void init_paths(void) {
     else snprintf(g_cfg_file, sizeof g_cfg_file, "%s/head_gestures.conf", TG_PATH_CONFIG);
 
     mkdir(g_run_dir, 0771);
+    snprintf(g_bridge_sock, sizeof g_bridge_sock, "%s/%s", g_run_dir, HG_BRIDGE_SOCK_NAME);
     snprintf(g_lock_path, sizeof g_lock_path, "%s/daemon.lock", g_run_dir);
     snprintf(g_state_path, sizeof g_state_path, "%s/daemon.state", g_run_dir);
     snprintf(g_status_path, sizeof g_status_path, "%s/%s", g_run_dir, TG_HOME_STATUS);
@@ -100,7 +103,7 @@ static int64_t now_ms(void) { return (int64_t)(now_us() / 1000ULL); }
 /* ---- Live state from preload + real hardware telemetry -------------------- */
 
 typedef struct {
-    int connected, armed, rec, vst, muted, analog;
+    int connected, armed, rec, vst, muted, analog, fpvos;
     int flight_s, rec_s;
     int rec_seq, rec_err, rec_action;
     int vst_seq, vst_ok, vst_open;
@@ -120,10 +123,7 @@ static int cmp_int(const void *a, const void *b) {
 }
 #endif
 
-static void read_preload_state(telemetry_t *t) {
-    char p[256], buf[448];
-    snprintf(p, sizeof p, "%s/%s", g_run_dir, HG_LIVE_STATE_NAME);
-    if (tg_status_read(p, buf, sizeof buf) < 0) return;
+static void parse_bridge_state(char *buf, telemetry_t *t) {
     for (char *l = buf; l && *l; ) {
         char *nl = strchr(l, '\n');
         if (nl) *nl = 0;
@@ -137,6 +137,7 @@ static void read_preload_state(telemetry_t *t) {
             else if (!strcmp(l, "vst")) t->vst = v;
             else if (!strcmp(l, "muted")) t->muted = v;
             else if (!strcmp(l, "analog")) t->analog = v;
+            else if (!strcmp(l, "fpvos")) t->fpvos = v;
             else if (!strcmp(l, "flight_s")) t->flight_s = v;
             else if (!strcmp(l, "rec_s")) t->rec_s = v;
             else if (!strcmp(l, "rec_seq")) t->rec_seq = v;
@@ -148,6 +149,47 @@ static void read_preload_state(telemetry_t *t) {
         }
         l = nl ? nl + 1 : NULL;
     }
+}
+
+/* Request-reply over owner-only AF_UNIX bridge.sock (pure RAM, zero flash writes). */
+static int bridge_request(char cmd, telemetry_t *t) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    if (snprintf(a.sun_path, sizeof a.sun_path, "%s", g_bridge_sock) >= (int)sizeof a.sun_path) {
+        close(fd);
+        return -1;
+    }
+    int r = connect(fd, (struct sockaddr *)&a, sizeof a);
+    if (r < 0 && errno == EINPROGRESS) {
+        struct pollfd p = { fd, POLLOUT, 0 };
+        if (poll(&p, 1, 150) <= 0) { close(fd); return -1; }
+    } else if (r < 0) {
+        close(fd);
+        return -1;
+    }
+    if (write(fd, &cmd, 1) != 1) { close(fd); return -1; }
+    char buf[512];
+    size_t pos = 0;
+    int64_t end = now_ms() + 250;
+    while (pos + 1 < sizeof buf && now_ms() < end) {
+        struct pollfd p = { fd, POLLIN, 0 };
+        int pr = poll(&p, 1, 100);
+        if (pr <= 0) break;
+        ssize_t n = read(fd, buf + pos, sizeof buf - 1 - pos);
+        if (n <= 0) break;
+        pos += (size_t)n;
+    }
+    close(fd);
+    buf[pos] = 0;
+    if (pos > 0 && t) parse_bridge_state(buf, t);
+    return pos > 0 ? 0 : -1;
+}
+
+static void read_preload_state(telemetry_t *t) {
+    (void)bridge_request('?', t);
 }
 
 /* Read-only tail search of DJI's blackbox log (SDK 1.6.0 compatible). */
@@ -277,16 +319,7 @@ static void read_hw_telemetry(telemetry_t *t) {
 /* ---- Preload command + UI sound feedback ---------------------------------- */
 
 static void send_preload_cmd(char cmd) {
-    char p[256];
-    snprintf(p, sizeof p, "%s/%s", g_run_dir, HG_CMD_SOCK_NAME);
-    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return;
-    struct sockaddr_un a;
-    memset(&a, 0, sizeof a);
-    a.sun_family = AF_UNIX;
-    if (snprintf(a.sun_path, sizeof a.sun_path, "%s", p) < (int)sizeof a.sun_path)
-        (void)!sendto(fd, &cmd, 1, MSG_DONTWAIT, (struct sockaddr *)&a, sizeof a);
-    close(fd);
+    (void)bridge_request(cmd, NULL);
 }
 
 static void play_ui_beep(char code) {
@@ -332,17 +365,20 @@ static void run_osmo_toggle(osmo_cli_res_t *res) {
         dup2(pfd[1], STDOUT_FILENO);
         dup2(pfd[1], STDERR_FILENO);
         close(pfd[1]);
-        /* Isolate target mod env so osmo_action_cli reads osmo_action.conf (not head_gestures.conf) */
-        char ocfg[300], orun[300];
+        /* Fully isolate target mod env so osmo_action_cli reads osmo_action's own paths */
+        char ocfg[300], orun[300], odata[300];
         const char *slash = strrchr(g_cfg_file, '/');
         if (slash && slash > g_cfg_file)
             snprintf(ocfg, sizeof ocfg, "%.*s/osmo_action.conf", (int)(slash - g_cfg_file), g_cfg_file);
         else
             snprintf(ocfg, sizeof ocfg, "%s/osmo_action.conf", TG_PATH_CONFIG);
         snprintf(orun, sizeof orun, "%s/osmo_action", g_run_root);
+        snprintf(odata, sizeof odata, "%s/osmo_action", TG_PATH_DATA);
         setenv("TG_MOD_ID", "osmo_action", 1);
         setenv("TG_CONFIG_FILE", ocfg, 1);
         setenv("TG_RUN_DIR", orun, 1);
+        setenv("TG_DATA_DIR", odata, 1);
+        unsetenv("TG_MOD_DIR");
         execl(cli, "osmo_action_cli", "toggle", (char *)NULL);
         _exit(127);
     }
@@ -350,7 +386,7 @@ static void run_osmo_toggle(osmo_cli_res_t *res) {
 
     char out[512];
     size_t pos = 0;
-    int64_t end = now_ms() + 15000;
+    int64_t end = now_ms() + 22000;
     while (pos + 1 < sizeof out && now_ms() < end) {
         struct pollfd p = { .fd = pfd[0], .events = POLLIN };
         int rem = (int)(end - now_ms());
@@ -678,30 +714,45 @@ static int app_in_front(void) {
     return access(p, F_OK) == 0;
 }
 
-/* Drain all buffered IMU samples after any blocking action (e.g. BLE or Real View) and
- * re-anchor neutral attitude with a fresh cooldown so stale backlog never fires phantom gestures. */
-static void drain_and_recenter_imu(int hub_fd, hg_detector *det,
-                                   float *last_yaw, float *last_pitch, uint64_t *last_t_us,
-                                   int *have_imu, uint64_t cooldown_us) {
-    if (hub_fd >= 0) {
-        tg_hub_msg m;
-        for (int i = 0; i < 600; i++) {
-            int r = tg_hub_recv(hub_fd, &m, 0);
-            if (r <= 0) break;
-            if (m.hdr.type == TG_HUB_SAMPLE && m.hdr.topic == TG_HUB_TOPIC_IMU) {
-                float y, p, roll;
-                tg_hub_imu_ypr(&m.u.imu, &y, &p, &roll);
-                *last_yaw = y;
-                *last_pitch = p;
-                *last_t_us = m.u.imu.t_us;
-                *have_imu = 1;
-                det->roll_deg = roll;
-            }
+/* Drain queued IMU backlog from hub_fd and return latest sample. */
+static void drain_imu_backlog(int hub_fd, float *last_yaw, float *last_pitch, float *last_roll,
+                              uint64_t *last_t_us, int *have_imu) {
+    if (hub_fd < 0) return;
+    tg_hub_msg m;
+    for (int i = 0; i < 600; i++) {
+        int r = tg_hub_recv(hub_fd, &m, 0);
+        if (r <= 0) break;
+        if (m.hdr.type == TG_HUB_SAMPLE && m.hdr.topic == TG_HUB_TOPIC_IMU) {
+            float y, p, roll;
+            tg_hub_imu_ypr(&m.u.imu, &y, &p, &roll);
+            *last_yaw = y;
+            *last_pitch = p;
+            *last_roll = roll;
+            *last_t_us = m.u.imu.t_us;
+            *have_imu = 1;
         }
     }
+}
+
+/* Drain IMU backlog after an action WITHOUT moving neutral center (yaw_ref / pitch_ref),
+ * because Double and Hold modes fire while the user's head is still turned! */
+static void drain_imu_post_action(int hub_fd, hg_detector *det, const hg_config *cfg,
+                                  float *last_yaw, float *last_pitch, float *last_roll,
+                                  uint64_t *last_t_us, int *have_imu, uint64_t cooldown_us) {
+    drain_imu_backlog(hub_fd, last_yaw, last_pitch, last_roll, last_t_us, have_imu);
+    if (*have_imu) {
+        hg_detector_post_action(det, cfg, *last_yaw, *last_pitch, *last_roll, *last_t_us, cooldown_us);
+    }
+}
+
+/* Explicit neutral-center recenter: ONLY used by manual "Calibrate Head Center" (SIGUSR1). */
+static void drain_and_recenter_imu(int hub_fd, hg_detector *det,
+                                   float *last_yaw, float *last_pitch, float *last_roll,
+                                   uint64_t *last_t_us, int *have_imu, uint64_t cooldown_us) {
+    drain_imu_backlog(hub_fd, last_yaw, last_pitch, last_roll, last_t_us, have_imu);
     if (*have_imu) {
         hg_detector_recenter(det, *last_yaw, *last_pitch, *last_t_us);
-        /* Skip warmup (already active) and apply explicit post-action refractory cooldown */
+        det->roll_deg = *last_roll;
         det->anchor_us = (*last_t_us > HG_WARMUP_US) ? (*last_t_us - HG_WARMUP_US) : 0;
         det->cooldown_until_us = *last_t_us + cooldown_us;
     }
@@ -751,9 +802,9 @@ static int run_daemon(pid_t watch_pid) {
 
     int hub_fd = -1, hub_busy = 0, warned = 0;
     int have_imu = 0;
-    float last_yaw = 0.0f, last_pitch = 0.0f;
+    float last_yaw = 0.0f, last_pitch = 0.0f, last_roll = 0.0f;
     uint64_t last_t_us = 0;
-    int64_t next_hub_try = 0, last_cfg = 0, last_hw = 0, last_draw = 0, last_parent = 0;
+    int64_t next_hub_try = 0, last_cfg = 0, last_hw = 0, last_draw = 0, last_parent = 0, last_poll_state = 0;
 
     enum { SHOW_NONE = 0, SHOW_HUD, SHOW_TOAST };
     int show_mode = SHOW_NONE;
@@ -776,6 +827,17 @@ static int run_daemon(pid_t watch_pid) {
         if (t_ms - last_cfg >= 500) {
             last_cfg = t_ms;
             reload_config(&cfg, &cfg_st);
+            if (tel.muted && !hg_config_uses_mute(&cfg)) {
+                send_preload_cmd('U');
+                tel.muted = 0;
+                tgc_log('I', "head_gestures", "Quick Mute auto-cleared (no longer assigned)");
+            }
+        }
+
+        /* Periodically refresh preload state over RAM socket (1 Hz) to keep mute indicator accurate */
+        if (t_ms - last_poll_state >= 1000) {
+            last_poll_state = t_ms;
+            read_preload_state(&tel);
         }
 
         /* Connect/subscribe to core.hub IMU topic */
@@ -801,7 +863,7 @@ static int run_daemon(pid_t watch_pid) {
         /* Manual "Calibrate Head Center" trigger via SIGUSR1 (`head_gestures_daemon recenter`) */
         if (g_recenter_req) {
             g_recenter_req = 0;
-            drain_and_recenter_imu(hub_fd, &det, &last_yaw, &last_pitch, &last_t_us, &have_imu, 1200000ULL);
+            drain_and_recenter_imu(hub_fd, &det, &last_yaw, &last_pitch, &last_roll, &last_t_us, &have_imu, 1200000ULL);
             if (cfg.beep_feedback) play_ui_beep('s');
             snprintf(toast_title, sizeof toast_title, "CENTER CALIBRATED");
             snprintf(toast_sub, sizeof toast_sub, "Neutral yaw 0° · pitch 0° saved");
@@ -831,6 +893,7 @@ static int run_daemon(pid_t watch_pid) {
                     tg_hub_imu_ypr(&m.u.imu, &yaw, &pitch, &roll);
                     last_yaw = yaw;
                     last_pitch = pitch;
+                    last_roll = roll;
                     last_t_us = m.u.imu.t_us;
                     have_imu = 1;
                     if (paused_by_app) {
@@ -889,27 +952,27 @@ static int run_daemon(pid_t watch_pid) {
                     show_until = now_ms() + TOAST_DURATION_MS;
                     last_draw = 0;
                 } else if (act == HG_ACT_MUTE) {
-                    send_preload_cmd('M');
-                    int next_muted = !tel.muted;
+                    bridge_request('M', &tel);
                     snprintf(toast_title, sizeof toast_title, "%s",
-                             next_muted ? "AUDIO MUTED" : "AUDIO ACTIVE");
+                             tel.muted ? "AUDIO MUTED" : "AUDIO ACTIVE");
                     snprintf(toast_sub, sizeof toast_sub, "%s",
-                             next_muted ? "Buzzer silenced by Head Gestures" : "Buzzer notifications restored");
-                    toast_dot = next_muted ? TG_UI_DOT_AMBER : TG_UI_DOT_GREEN;
+                             tel.muted ? "All buzzer tones muted (incl. warnings)" : "Buzzer notifications restored");
+                    toast_dot = tel.muted ? TG_UI_DOT_AMBER : TG_UI_DOT_GREEN;
                     show_mode = SHOW_TOAST;
                     show_until = t_ms + TOAST_DURATION_MS;
                     last_draw = 0;
                 } else if (act == HG_ACT_REALVIEW) {
-                    if (!tel.vst && (tel.armed || tel.analog)) {
+                    if (!tel.vst && (tel.armed || tel.analog || tel.fpvos)) {
                         snprintf(toast_title, sizeof toast_title, "REAL VIEW BLOCKED");
                         snprintf(toast_sub, sizeof toast_sub, "%s",
-                                 tel.armed ? "Disarm aircraft first" : "Not available in Analog mode");
+                                 tel.armed ? "Disarm aircraft first"
+                                 : tel.analog ? "Not available in Analog mode" : "Not available in fpvOS mode");
                         toast_dot = TG_UI_DOT_AMBER;
                     } else {
                         int prev_vseq = tel.vst_seq;
                         send_preload_cmd('V');
                         int responded = 0;
-                        for (int i = 0; i < 65; i++) {
+                        for (int i = 0; i < 70; i++) {
                             tgc_sleep_ms(20);
                             read_preload_state(&tel);
                             if (tel.vst_seq != prev_vseq) { responded = 1; break; }
@@ -960,8 +1023,9 @@ static int run_daemon(pid_t watch_pid) {
                     show_until = now_ms() + 3000;
                     last_draw = 0;
                 }
-                /* Flush any IMU backlog queued while the action ran & re-anchor neutral center */
-                drain_and_recenter_imu(hub_fd, &det, &last_yaw, &last_pitch, &last_t_us, &have_imu, HG_COOLDOWN_US);
+                /* Drain IMU backlog queued while the action ran WITHOUT shifting neutral center */
+                drain_imu_post_action(hub_fd, &det, &cfg, &last_yaw, &last_pitch, &last_roll,
+                                      &last_t_us, &have_imu, HG_COOLDOWN_US);
             }
         }
 
@@ -996,12 +1060,16 @@ static int run_daemon(pid_t watch_pid) {
             publish_home_status("amber", "Waiting", "core.hub not ready", "Wait");
         else if (hub_busy)
             publish_home_status("amber", "IMU busy", "DJI Head Tracking active", "Busy");
+        else if (tel.muted)
+            publish_home_status("amber", "Muted", "Buzzer silenced (incl. warnings)", "MUTE");
         else if (show_mode == SHOW_HUD)
             publish_home_status("blue", "HUD Open", det_txt, "HUD");
         else
             publish_home_status("green", "Active", det_txt, hg_mode_short(cfg.trigger_mode));
     }
 
+    /* Always restore buzzer Quick Mute before exiting */
+    send_preload_cmd('U');
     overlay_release(&ovl);
     if (ui) tg_ui_close(ui);
     if (hub_fd >= 0) {

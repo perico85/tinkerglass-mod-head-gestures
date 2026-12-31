@@ -4,7 +4,7 @@
   "sdk": "^1.6.0",
   "id": "head_gestures",
   "name": "Head Gestures",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "summary": "Hands-free 100 Hz IMU head gestures for live Telemetry HUD, DVR recording, Osmo Action 6 BLE REC, Quick Mute, Real View, and Console.",
   "description": "Uses the DJI Goggles 3 built-in 6-axis IMU (100 Hz via core.hub) to trigger hands-free cockpit actions with deliberate head gestures \u2014 keeping both hands on the transmitter sticks. By default, a safe double-turn left opens a translucent theme-aware Telemetry HUD overlay (goggles battery & pack temp, CPU/RF thermals, fan RPM, microSD free space, armed/flight timer, and live yaw/pitch tape), and a double-turn right starts or stops goggles DVR recording. Also supports Quick Mute, Real View (disarmed digital only), and Open Console (disarmed only), with live-adjustable threshold angle, Hold/Single/Double modes, and HUD position. Note: shares the MCU attitude bus (test:3) with DJI's stock Head Tracking \u2014 toggle Head Gestures off from its menu page before flying Avata 2 native Head Tracking.",
   "authors": [
@@ -26,11 +26,11 @@
   "capabilities": [
     "subscribes to the goggles' 100 Hz head IMU through core.hub while active (releases it immediately when toggled off)",
     "draws a temporary translucent Telemetry HUD and action toast through core.display's overlay card without stealing buttons",
-    "reads goggles battery, CPU/RF temperature, fan speed, microSD free space, and DJI OSD connected/armed/recording status (hooks EwGetAutoObject / DuOSDCommonStatus on UI thread)",
-    "interposes gs_buzzer_playback in dji_glasses solely when Quick Mute is active (passes straight through otherwise)",
-    "toggles goggles DVR recording (RecordManager), Real View (VirtualLvManager/VstManager, blocked while armed or in Analog mode), or the tinkerglass console (TG_FILE_LAUNCH, blocked while armed)",
-    "optionally invokes companion osmo_action_cli toggle (with isolated TG_MOD_ID/TG_CONFIG_FILE env) if the user selects 'Osmo Action 6 REC' and has osmo_action installed",
-    "runs its IMU detector and HUD renderer in a separate background process managed by a toggle switch and Calibrate Head Center action; writes only under run/head_gestures/ and never touches /system or /vendor"
+    "reads goggles battery, CPU/RF temperature, fan speed, microSD free space, and DJI OSD connected/armed/recording status strictly on the Embedded Wizard UI thread (fail-closed armed guard retained across link loss)",
+    "interposes gs_buzzer_playback in dji_glasses solely when Quick Mute is active (silences all buzzer notes including warnings, shows an amber MUTE Home pill, and auto-restores whenever Head Gestures stops or Quick Mute is unassigned)",
+    "toggles goggles DVR recording (RecordManager on UI thread; blocks stopping while armed by default), Real View (single UI-thread toggle, blocked while armed or in Analog/fpvOS mode), or the tinkerglass console (TG_FILE_LAUNCH, blocked while armed)",
+    "optionally invokes companion osmo_action_cli toggle (with fully isolated TG_MOD_ID, TG_CONFIG_FILE, TG_RUN_DIR, TG_DATA_DIR env) if the user selects 'Osmo Action 6 REC' and has osmo_action installed",
+    "runs its IMU detector and HUD renderer in a separate background process communicating over an owner-only (0600) RAM Unix socket in run/head_gestures/bridge.sock (zero flash writes for live state); never touches /system or /vendor"
   ],
   "build": {
     "preload": {
@@ -163,6 +163,13 @@
       "default": false,
       "live": true,
       "help": "Swap left and right turn directions if your goggles yaw feels reversed."
+    },
+    "allow_stop_armed": {
+      "type": "bool",
+      "label": "Allow DVR stop while armed",
+      "default": false,
+      "live": true,
+      "help": "Off (recommended): head gestures can still start DVR while armed, but cannot accidentally stop an active recording in flight."
     },
     "hud_seconds": {
       "type": "int",

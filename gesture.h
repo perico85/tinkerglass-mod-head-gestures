@@ -80,9 +80,8 @@ enum hg_gesture {
 #define HG_ROLL_REJECT_DEG    45.0f      /* ignore gestures while head is rolled > 45° */
 #define HG_BASELINE_TAU_S      6.0f      /* adaptive neutral center time constant (seconds) */
 
-/* RAM IPC paths shared by head_gestures.so (preload) and head_gestures_daemon */
-#define HG_CMD_SOCK_NAME   "tg-head-gestures-cmd.sock"
-#define HG_LIVE_STATE_NAME "tg-head-gestures-live.state"
+/* RAM IPC socket name (inside run/head_gestures/ with mode 0600 — zero flash writes for live state) */
+#define HG_BRIDGE_SOCK_NAME "bridge.sock"
 
 typedef struct hg_config {
     int auto_start;
@@ -92,6 +91,7 @@ typedef struct hg_config {
     int trigger_mode;
     int angle_deg;
     int invert_yaw;
+    int allow_stop_armed;
     int hud_seconds;
     int hud_position;
     int beep_feedback;
@@ -105,6 +105,7 @@ static inline void hg_config_defaults(hg_config *c) {
     c->trigger_mode = HG_MODE_DOUBLE;
     c->angle_deg = HG_ANGLE_DEFAULT;
     c->invert_yaw = 0;
+    c->allow_stop_armed = 0;
     c->hud_seconds = HG_HUD_SEC_DEFAULT;
     c->hud_position = HG_POS_TOP_CENTER;
     c->beep_feedback = 1;
@@ -209,6 +210,7 @@ static inline void hg_config_parse(const char *text, hg_config *c) {
                 else if (!strcmp(k, "trigger_mode")) c->trigger_mode = hg_parse_mode(v);
                 else if (!strcmp(k, "angle_deg")) c->angle_deg = hg_clamp_int(atoi(v), HG_ANGLE_MIN, HG_ANGLE_MAX);
                 else if (!strcmp(k, "invert_yaw")) c->invert_yaw = hg_parse_bool(v, 0);
+                else if (!strcmp(k, "allow_stop_armed")) c->allow_stop_armed = hg_parse_bool(v, 0);
                 else if (!strcmp(k, "hud_seconds")) c->hud_seconds = hg_clamp_int(atoi(v), HG_HUD_SEC_MIN, HG_HUD_SEC_MAX);
                 else if (!strcmp(k, "hud_position")) c->hud_position = hg_parse_pos(v);
                 else if (!strcmp(k, "beep_feedback")) c->beep_feedback = hg_parse_bool(v, 1);
@@ -437,11 +439,77 @@ static inline int hg_detector_update(hg_detector *d, const hg_config *cfg,
     return HG_GEST_NONE;
 }
 
+/* Advance detector timestamp after draining post-action IMU backlog WITHOUT overwriting
+ * neutral yaw_ref / pitch_ref (Double and Hold modes fire while the head is still turned!).
+ * Preserves the original center so returning straight ahead never reads as an opposite turn. */
+static inline void hg_detector_post_action(hg_detector *d, const hg_config *cfg,
+                                           float yaw_deg, float pitch_deg, float roll_deg,
+                                           uint64_t t_us, uint64_t cooldown_us) {
+    if (!isfinite(yaw_deg) || !isfinite(pitch_deg) || !isfinite(roll_deg))
+        return;
+    if (!d->initialized) {
+        hg_detector_recenter(d, yaw_deg, pitch_deg, t_us);
+        d->roll_deg = roll_deg;
+        d->cooldown_until_us = t_us + cooldown_us;
+        return;
+    }
+
+    d->last_us = t_us;
+    d->roll_deg = roll_deg;
+    d->pending_dir = HG_GEST_NONE;
+    d->pending_until_us = 0;
+
+    float yaw_th = (float)hg_clamp_int(cfg ? cfg->angle_deg : HG_ANGLE_DEFAULT, HG_ANGLE_MIN, HG_ANGLE_MAX);
+    float pitch_th = hg_pitch_thresh((int)yaw_th);
+    float dy = hg_wrap_deg(yaw_deg - d->yaw_ref);
+    float dp = pitch_deg - d->pitch_ref;
+    float eff_dy = (cfg && cfg->invert_yaw) ? -dy : dy;
+    d->rel_yaw = eff_dy;
+    d->rel_pitch = dp;
+
+    if (d->active_dir != HG_GEST_NONE && hg_still_in_dir(d->active_dir, eff_dy, dp, yaw_th, pitch_th)) {
+        d->fired_in_excursion = 1;
+    } else {
+        d->active_dir = HG_GEST_NONE;
+        d->active_since_us = 0;
+        d->fired_in_excursion = 0;
+    }
+    if (d->cooldown_until_us < t_us + cooldown_us)
+        d->cooldown_until_us = t_us + cooldown_us;
+}
+
+/* Fail-closed armed-state evaluator:
+ * - Missing symbols or NULL status object -> returns 1 (fail closed: block Real View / Console).
+ * - Live UAV link (conn == 1) -> returns motors != 0 and records *known_io = 1.
+ * - Disconnected (conn == 0) before any link -> bench startup (*known_io = 1, returns 0).
+ * - Disconnected (conn == 0) after link -> keeps prev_armed (stays blocked on mid-flight link loss!). */
+static inline int hg_eval_armed_state(int symbols_ok, int has_obj, int conn, int motors,
+                                      int *known_io, int prev_armed) {
+    if (!symbols_ok || !has_obj) return 1;
+    if (conn) {
+        if (known_io) *known_io = 1;
+        return motors ? 1 : 0;
+    }
+    if (known_io && !*known_io) {
+        *known_io = 1;
+        return 0;
+    }
+    return prev_armed ? 1 : 0;
+}
+
+static inline int hg_config_uses_mute(const hg_config *c) {
+    if (!c) return 0;
+    return c->left_action == HG_ACT_MUTE ||
+           c->right_action == HG_ACT_MUTE ||
+           c->nod_action == HG_ACT_MUTE;
+}
+
 /* ---- DVR Toggle Feedback Formatting (shared with host unit tests) -------- */
 
 enum {
     HG_REC_ERR_NO_SERVICE = -1,
     HG_REC_ERR_STOPPING   = -2,
+    HG_REC_ERR_ARMED_STOP = -3,
     HG_REC_ERR_NO_SOURCE  = -1008
 };
 
@@ -460,6 +528,9 @@ static inline void hg_format_rec_feedback(int responded, int rec_err, int rec_ac
     if (!responded) {
         out->title = "DVR NO RESPONSE";
         snprintf(sub_buf, sub_cap, "Preload bridge busy");
+    } else if (rec_err == HG_REC_ERR_ARMED_STOP) {
+        out->title = "DVR STOP BLOCKED";
+        snprintf(sub_buf, sub_cap, "Disarm first (in-flight DVR guard)");
     } else if (rec_err == HG_REC_ERR_NO_SOURCE) {
         out->title = "DVR UNAVAILABLE";
         snprintf(sub_buf, sub_cap, "No active video feed or microSD");

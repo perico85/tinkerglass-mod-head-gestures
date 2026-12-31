@@ -261,6 +261,90 @@ static void test_dvr_feedback_formatting(void) {
     assert(fb.ok == 0 && strcmp(fb.title, "DVR NO RESPONSE") == 0);
 }
 
+static void test_post_action_preserves_neutral_center(void) {
+    /* Double mode: 2nd turn fires while head is STILL turned (+42°).
+     * Calling hg_detector_post_action() MUST NOT overwrite yaw_ref with +42°! */
+    hg_detector d;
+    hg_config c;
+    hg_detector_reset(&d);
+    hg_config_defaults(&c);
+    c.trigger_mode = HG_MODE_DOUBLE;
+    c.angle_deg = 35;
+
+    uint64_t t = 1000000ULL;
+    assert(feed_const(&d, &c, &t, 0.0f, 0.0f, 0.0f, 1200) == HG_GEST_NONE);
+    assert(feed_const(&d, &c, &t, 42.0f, 0.0f, 0.0f, 200) == HG_GEST_NONE);
+    assert(feed_const(&d, &c, &t, 0.0f, 0.0f, 0.0f, 200) == HG_GEST_NONE);
+    assert(feed_const(&d, &c, &t, 42.0f, 0.0f, 0.0f, 120) == HG_GEST_RIGHT);
+
+    /* Simulate a 2.5 s blocking action (e.g. Osmo BLE) while head is still at +42° */
+    t += 2500000ULL;
+    hg_detector_post_action(&d, &c, 42.0f, 0.0f, 0.0f, t, HG_COOLDOWN_US);
+    assert(fabsf(d.yaw_ref) < 2.0f); /* Neutral center stayed at ~0°, NOT +42°! */
+
+    /* Head returns straight forward (0°): MUST NOT trigger opposite LEFT gesture */
+    assert(feed_const(&d, &c, &t, 0.0f, 0.0f, 0.0f, 2000) == HG_GEST_NONE);
+    assert(fabsf(d.yaw_ref) < 2.0f);
+
+    /* Next Double turn right at normal +42° (NOT +80°!) MUST trigger cleanly */
+    assert(feed_const(&d, &c, &t, 42.0f, 0.0f, 0.0f, 200) == HG_GEST_NONE);
+    assert(feed_const(&d, &c, &t, 0.0f, 0.0f, 0.0f, 200) == HG_GEST_NONE);
+    assert(feed_const(&d, &c, &t, 42.0f, 0.0f, 0.0f, 120) == HG_GEST_RIGHT);
+
+    /* Hold mode: fires while head is STILL held at -42° -> center stays ~0° */
+    hg_detector_reset(&d);
+    c.trigger_mode = HG_MODE_HOLD;
+    t = 1000000ULL;
+    assert(feed_const(&d, &c, &t, 0.0f, 0.0f, 0.0f, 1200) == HG_GEST_NONE);
+    assert(feed_const(&d, &c, &t, -42.0f, 0.0f, 0.0f, 650) == HG_GEST_LEFT);
+    hg_detector_post_action(&d, &c, -42.0f, 0.0f, 0.0f, t + 50000ULL, HG_COOLDOWN_US);
+    t += 50000ULL;
+    assert(fabsf(d.yaw_ref) < 2.0f);
+    assert(feed_const(&d, &c, &t, 0.0f, 0.0f, 0.0f, 2000) == HG_GEST_NONE);
+    assert(feed_const(&d, &c, &t, -42.0f, 0.0f, 0.0f, 650) == HG_GEST_LEFT);
+}
+
+static void test_armed_guard_fail_closed(void) {
+    int known = 0;
+    /* 1. Missing symbols -> fail closed (armed = 1) */
+    assert(hg_eval_armed_state(0, 1, 0, 0, &known, 0) == 1);
+    assert(known == 0);
+    /* 2. NULL EW status object -> fail closed (armed = 1) */
+    assert(hg_eval_armed_state(1, 0, 0, 0, &known, 0) == 1);
+    assert(known == 0);
+    /* 3. Bench boot: symbols ok, status object present, no drone yet -> disarmed (0) */
+    int armed = hg_eval_armed_state(1, 1, 0, 0, &known, 1);
+    assert(armed == 0 && known == 1);
+    /* 4. Drone connects disarmed -> 0 */
+    armed = hg_eval_armed_state(1, 1, 1, 0, &known, armed);
+    assert(armed == 0);
+    /* 5. Drone arms -> 1 */
+    armed = hg_eval_armed_state(1, 1, 1, 1, &known, armed);
+    assert(armed == 1);
+    /* 6. Mid-flight link loss (conn=0 while flying) -> MUST STAY ARMED (1)! */
+    armed = hg_eval_armed_state(1, 1, 0, 0, &known, armed);
+    assert(armed == 1);
+    /* 7. Link returns and pilot disarms -> 0, then battery unplugged (conn=0) -> stays 0 */
+    armed = hg_eval_armed_state(1, 1, 1, 0, &known, armed);
+    assert(armed == 0);
+    armed = hg_eval_armed_state(1, 1, 0, 0, &known, armed);
+    assert(armed == 0);
+
+    /* DVR stop blocked while armed feedback + allow_stop_armed config default */
+    char sub[64];
+    hg_rec_feedback fb;
+    hg_format_rec_feedback(1, HG_REC_ERR_ARMED_STOP, 0, sub, sizeof sub, &fb);
+    assert(fb.ok == 0 && strcmp(fb.title, "DVR STOP BLOCKED") == 0);
+
+    hg_config cfg;
+    hg_config_defaults(&cfg);
+    assert(cfg.allow_stop_armed == 0);
+    assert(hg_config_uses_mute(&cfg) == 0);
+    hg_config_parse("allow_stop_armed=1\nleft_action=Quick Mute\n", &cfg);
+    assert(cfg.allow_stop_armed == 1);
+    assert(hg_config_uses_mute(&cfg) == 1);
+}
+
 int main(void) {
     test_config_parsing();
     test_wrap_and_drift();
@@ -270,6 +354,8 @@ int main(void) {
     test_cross_axis_and_roll_rejection();
     test_gap_recenter_and_warmup();
     test_dvr_feedback_formatting();
+    test_post_action_preserves_neutral_center();
+    test_armed_guard_fail_closed();
     puts("head_gestures driver OK");
     return 0;
 }

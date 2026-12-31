@@ -87,6 +87,12 @@ static inline void osmo_format_toast(const osmo_cli_res_t *r, osmo_toast_t *t)
         } else if (r && !strcmp(r->err_code, "no_hci0")) {
             snprintf(t->title, sizeof t->title, "G3 BLUETOOTH OFF");
             snprintf(t->sub, sizeof t->sub, "Enable Auto-enable hci0 in Osmo mod");
+        } else if (r && !strcmp(r->err_code, "bt_busy")) {
+            snprintf(t->title, sizeof t->title, "BT USED BY DJI");
+            snprintf(t->sub, sizeof t->sub, "Restart goggles to free bluetoothd");
+        } else if (r && !strcmp(r->err_code, "timeout")) {
+            snprintf(t->title, sizeof t->title, "ACTION 6 TIMEOUT");
+            snprintf(t->sub, sizeof t->sub, "BLE command timed out");
         } else if (r && !strcmp(r->err_code, "not_installed")) {
             snprintf(t->title, sizeof t->title, "OSMO MOD MISSING");
             snprintf(t->sub, sizeof t->sub, "Install Osmo Action BLE mod first");
